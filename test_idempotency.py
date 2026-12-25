@@ -3,7 +3,7 @@ import tempfile
 import threading
 import unittest
 
-from idempotency import IdempotencyStore, InProgressError, KeyReusedError, SafeToRetry
+from idempotency import IdempotencyStore, InProgressError, KeyReusedError, NotPendingError, SafeToRetry
 
 
 class IdempotencyTests(unittest.TestCase):
@@ -108,6 +108,35 @@ class IdempotencyTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(len(results), 5)
             self.assertIn({"ok": True}, results)
+
+
+    def test_threads_can_share_one_store(self):
+        with tempfile.TemporaryDirectory() as d:
+            store, errors = IdempotencyStore(os.path.join(d, "keys.db")), []
+
+            def worker(n):
+                for i in range(25):
+                    try:
+                        store.run("m1", f"{n}-{i}", {"amount": i}, lambda: {"ok": True})
+                    except Exception as exc:  # collected and asserted below
+                        errors.append(repr(exc))
+
+            threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            done = store.db.execute("SELECT COUNT(*) FROM idempotency WHERE state = 'done'").fetchone()[0]
+            store.db.close()
+            self.assertEqual((errors, done), ([], 100))
+
+    def test_resolve_and_release_need_a_pending_key(self):
+        first = self.store.run("m1", "k1", {"amount": 100}, self.charge)
+        for call in (lambda: self.store.resolve("m1", "k1", {"status": "other"}), lambda: self.store.release("m1", "k1"),
+                     lambda: self.store.resolve("m1", "typo", {}), lambda: self.store.release("m1", "typo")):
+            with self.assertRaises(NotPendingError):
+                call()
+        self.assertEqual(self.store.run("m1", "k1", {"amount": 100}, self.charge), first)
 
 
 if __name__ == "__main__":
